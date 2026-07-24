@@ -1,0 +1,166 @@
+name: .NET Lambda trunk delivery
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Build/deploy current main, or roll back a deployed environment
+        required: true
+        default: build_deploy
+        type: choice
+        options: [build_deploy, rollback]
+      environment:
+        description: Used only for rollback
+        required: true
+        default: dev
+        type: choice
+        options: [dev, test, prod]
+      rollback_iterations:
+        description: Used only for rollback: published versions to go back
+        required: true
+        default: "1"
+        type: choice
+        options: ["1", "2", "3", "4"]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  test:
+    if: github.event_name != 'workflow_dispatch' || inputs.operation == 'build_deploy'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: 8.0.x }
+      - run: dotnet test app/TrunkLambda.Tests/TrunkLambda.Tests.csproj --configuration Release
+
+  build:
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.operation == 'build_deploy')
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: 8.0.x }
+      - id: version
+        run: echo "value=1.0.${GITHUB_RUN_NUMBER}+${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      - name: Package .NET Lambda
+        run: |
+          dotnet tool install -g Amazon.Lambda.Tools
+          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+          $HOME/.dotnet/tools/dotnet-lambda package --project-location app/TrunkLambda --configuration Release --output-package build/lambda.zip
+      - name: Store versioned build in GitHub Actions Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lambda-${{ steps.version.outputs.value }}
+          path: build/lambda.zip
+          if-no-files-found: error
+          retention-days: 30
+
+  deploy-dev:
+    needs: build
+    environment: dev
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ secrets.AWS_REGION }}
+      - uses: hashicorp/setup-terraform@v3
+      - run: |
+          curl -sSL -o /usr/local/bin/terragrunt https://github.com/gruntwork-io/terragrunt/releases/download/v0.67.16/terragrunt_linux_amd64
+          chmod +x /usr/local/bin/terragrunt
+      - uses: actions/download-artifact@v4
+        with:
+          name: lambda-${{ needs.build.outputs.version }}
+          path: build
+      - run: cp infrastructure/live/terragrunt.hcl.example infrastructure/live/terragrunt.hcl
+      - name: Deploy immutable build
+        working-directory: infrastructure/live/dev
+        env:
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+          TF_LOCK_TABLE: ${{ secrets.TF_LOCK_TABLE }}
+          DEPLOY_ENV: dev
+          ARTIFACT_VERSION: ${{ needs.build.outputs.version }}
+          ARTIFACT_PATH: ${{ github.workspace }}/build/lambda.zip
+        run: terragrunt apply --auto-approve
+
+  deploy-test:
+    needs: [build, deploy-dev]
+    environment: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with: { role-to-assume: ${{ secrets.AWS_ROLE_ARN }}, aws-region: ${{ secrets.AWS_REGION }} }
+      - uses: hashicorp/setup-terraform@v3
+      - run: curl -sSL -o /usr/local/bin/terragrunt https://github.com/gruntwork-io/terragrunt/releases/download/v0.67.16/terragrunt_linux_amd64 && chmod +x /usr/local/bin/terragrunt
+      - uses: actions/download-artifact@v4
+        with: { name: lambda-${{ needs.build.outputs.version }}, path: build }
+      - run: cp infrastructure/live/terragrunt.hcl.example infrastructure/live/terragrunt.hcl
+      - working-directory: infrastructure/live/test
+        env:
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+          TF_LOCK_TABLE: ${{ secrets.TF_LOCK_TABLE }}
+          DEPLOY_ENV: test
+          ARTIFACT_VERSION: ${{ needs.build.outputs.version }}
+          ARTIFACT_PATH: ${{ github.workspace }}/build/lambda.zip
+        run: terragrunt apply --auto-approve
+
+  deploy-prod:
+    needs: [build, deploy-test]
+    environment: prod
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with: { role-to-assume: ${{ secrets.AWS_ROLE_ARN }}, aws-region: ${{ secrets.AWS_REGION }} }
+      - uses: hashicorp/setup-terraform@v3
+      - run: curl -sSL -o /usr/local/bin/terragrunt https://github.com/gruntwork-io/terragrunt/releases/download/v0.67.16/terragrunt_linux_amd64 && chmod +x /usr/local/bin/terragrunt
+      - uses: actions/download-artifact@v4
+        with: { name: lambda-${{ needs.build.outputs.version }}, path: build }
+      - run: cp infrastructure/live/terragrunt.hcl.example infrastructure/live/terragrunt.hcl
+      - working-directory: infrastructure/live/prod
+        env:
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+          TF_LOCK_TABLE: ${{ secrets.TF_LOCK_TABLE }}
+          DEPLOY_ENV: prod
+          ARTIFACT_VERSION: ${{ needs.build.outputs.version }}
+          ARTIFACT_PATH: ${{ github.workspace }}/build/lambda.zip
+        run: terragrunt apply --auto-approve
+
+  rollback:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'rollback'
+    environment: ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with: { role-to-assume: ${{ secrets.AWS_ROLE_ARN }}, aws-region: ${{ secrets.AWS_REGION }} }
+      - name: Move live alias back by one to four published versions
+        env:
+          DEPLOY_ENV: ${{ inputs.environment }}
+          ITERATIONS: ${{ inputs.rollback_iterations }}
+        run: |
+          set -euo pipefail
+          function_name="trunk-dotnet-lambda-${DEPLOY_ENV}"
+          current=$(aws lambda get-alias --function-name "$function_name" --name live --query FunctionVersion --output text)
+          mapfile -t versions < <(aws lambda list-versions-by-function --function-name "$function_name" --query 'Versions[?Version!=`$LATEST`].Version' --output json | jq -r 'sort_by(tonumber) | reverse | .[]')
+          current_index=-1
+          for index in "${!versions[@]}"; do [[ "${versions[$index]}" == "$current" ]] && current_index=$index && break; done
+          test "$current_index" -ge 0
+          target="${versions[$((current_index + ITERATIONS))]:-}"
+          test -n "$target"
+          aws lambda update-alias --function-name "$function_name" --name live --function-version "$target"
+          echo "Rolled ${function_name}: ${current} -> ${target}"
