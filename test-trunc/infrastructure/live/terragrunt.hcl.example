@@ -1,0 +1,16 @@
+remote_state {
+  backend = "s3"
+  config = {
+    bucket = get_env("TF_STATE_BUCKET")
+    key = "trunk-dotnet-lambda/${get_env("DEPLOY_ENV")}/terraform.tfstate"
+    region = get_env("AWS_REGION")
+    dynamodb_table = get_env("TF_LOCK_TABLE")
+    encrypt = true
+  }
+}
+inputs = {
+  application = "trunk-dotnet-lambda"
+  environment = get_env("DEPLOY_ENV")
+  artifact_version = get_env("ARTIFACT_VERSION")
+  artifact_path = get_env("ARTIFACT_PATH")
+}
